@@ -486,9 +486,9 @@ class _AudioPage extends StatelessWidget {
           ),
           const _SectionTitle('当前状态'),
           _StatusStrip(controller: controller),
-          if (controller.error != null) ...<Widget>[
+          if (controller.audioPageMessage case final message?) ...<Widget>[
             const SizedBox(height: 14),
-            _ErrorBanner(message: controller.error!),
+            _ErrorBanner(message: message),
           ],
         ],
       ),
