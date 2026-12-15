@@ -2,12 +2,10 @@ import 'dart:io';
 
 import 'package:bluetooth_audio_manager/app_controller.dart';
 import 'package:bluetooth_audio_manager/bluetooth_audio_platform.dart';
+import 'package:bluetooth_audio_manager/local_preferences.dart';
 import 'package:bluetooth_audio_manager/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_windows/path_provider_windows.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
-import 'package:shared_preferences_windows/shared_preferences_windows.dart';
 
 class _TestPathProvider extends PathProviderWindows {
   _TestPathProvider(this.path);
@@ -57,13 +55,9 @@ void main() {
       '${directory.path}${Platform.pathSeparator}shared_preferences.json',
     );
     audio = _TestAudioPlatform();
-    SharedPreferences.setMockInitialValues({});
-    SharedPreferencesStorePlatform.instance = SharedPreferencesWindows()
-      ..pathProvider = _TestPathProvider(directory.path);
   });
 
   tearDown(() async {
-    SharedPreferences.setMockInitialValues({});
     await directory.delete(recursive: true);
   });
 
@@ -108,7 +102,71 @@ void main() {
     expect(controller.desiredMode, BluetoothAudioMode.hfp);
     expect(controller.audioPageMessage, isNull);
     expect(await settings.readAsString(), contents);
-    expect((await directory.list().single).path, settings.path);
+    expect(await settings.exists(), isTrue);
+  });
+
+  test(
+    'restores saved settings after corruption or a missing primary',
+    () async {
+      final paths = _TestPathProvider(directory.path);
+      await settings.writeAsString('{"flutter.dark_theme":false,"other":7}');
+      final prefs = await LocalPreferences.open(paths);
+      await Future.wait([
+        prefs.set('desired_mode', 'automatic'),
+        prefs.set('launch_at_startup', false),
+      ]);
+      final saved = await settings.readAsString();
+      expect(await File('${settings.path}.bak').readAsString(), saved);
+      await settings.writeAsBytes(List.filled(71, 0));
+      final controller = makeController();
+      await controller.initialize();
+      expect(controller.darkThemeEnabled, isFalse);
+      expect(controller.launchAtStartupEnabled, isFalse);
+      expect(controller.desiredMode, BluetoothAudioMode.automatic);
+      expect(controller.audioPageMessage, contains('从上次保存的备份恢复'));
+      expect(await settings.readAsString(), saved);
+      await settings.delete();
+      await LocalPreferences.open(paths);
+      expect(await settings.readAsString(), saved);
+      expect(saved, contains('"other":7'));
+    },
+  );
+
+  test(
+    'failed staging leaves both copies readable and the next write succeeds',
+    () async {
+      final prefs = await LocalPreferences.open(
+        _TestPathProvider(directory.path),
+      );
+      await prefs.set('dark_theme', true);
+      final staged = Directory('${settings.path}.tmp');
+      await staged.create();
+      await prefs.set('dark_theme', false);
+      expect(prefs.warning, contains('保存失败'));
+      expect(await settings.readAsString(), '{"flutter.dark_theme":true}');
+      expect(
+        await File('${settings.path}.bak').readAsString(),
+        await settings.readAsString(),
+      );
+      await staged.delete();
+      await prefs.set('dark_theme', false);
+      expect(await settings.readAsString(), '{"flutter.dark_theme":false}');
+    },
+  );
+
+  test('skips redundant writes and repairs a damaged backup', () async {
+    final paths = _TestPathProvider(directory.path);
+    await settings.writeAsString('{"flutter.selected_device_id":"same"}');
+    await File('${settings.path}.bak').writeAsString('{');
+    final prefs = await LocalPreferences.open(paths);
+    await settings.setLastModified(DateTime(2020));
+    final before = await settings.lastModified();
+    await prefs.set('selected_device_id', 'same');
+    expect(await settings.lastModified(), before);
+    expect(
+      await File('${settings.path}.bak').readAsString(),
+      await settings.readAsString(),
+    );
   });
 
   test('finishes loading and preserves the file if recovery fails', () async {
@@ -123,6 +181,6 @@ void main() {
     expect(controller.audioPageMessage, contains('设置更改无法保存'));
     await controller.setDarkTheme(false);
     expect(await settings.readAsBytes(), bytes);
-    expect((await directory.list().single).path, settings.path);
+    expect(await settings.exists(), isTrue);
   });
 }

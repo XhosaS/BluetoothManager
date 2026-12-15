@@ -30,6 +30,7 @@ class AudioManager {
   BluetoothAudioDeviceNative GetDevice(const std::wstring& device_id);
   std::string Diagnostics();
   BluetoothAudioStatusNative GetStatus(const std::wstring& device_id);
+  BluetoothAudioStatusNative CheckPlayback(const std::wstring& device_id);
   BluetoothAudioStatusNative SetMode(const std::wstring& device_id,
                                      const std::string& mode);
   BluetoothAudioStatusNative Reconnect(const std::wstring& device_id,

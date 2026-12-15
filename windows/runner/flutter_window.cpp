@@ -273,11 +273,6 @@ bool FlutterWindow::OnCreate() {
             result->Error("invalid_argument", "缺少蓝牙设备标识。");
             return;
           }
-          if (call.method_name() == "getStatus") {
-            result->Success(flutter::EncodableValue(
-                EncodeStatus(audio_manager_->GetStatus(Utf8ToWide(id)))));
-            return;
-          }
           if (call.method_name() == "watchDevice") {
             watched_device_id_ = Utf8ToWide(id);
             const auto device = audio_manager_->GetDevice(watched_device_id_);
@@ -285,7 +280,9 @@ bool FlutterWindow::OnCreate() {
             result->Success();
             return;
           }
-          if (call.method_name() == "setMode" || call.method_name() == "reconnect") {
+          if (call.method_name() == "setMode" || call.method_name() == "reconnect" ||
+              call.method_name() == "getStatus") {
+            const bool check_playback = call.method_name() == "getStatus";
             const bool reconnect = call.method_name() == "reconnect";
             const std::string mode = MapString(call.arguments(), "mode");
             if (audio_mode_task_running_.exchange(true)) {
@@ -294,7 +291,8 @@ bool FlutterWindow::OnCreate() {
             }
 
             const HWND window = GetHandle();
-            std::thread([window, id, mode, reconnect, result = std::move(result)]() mutable {
+            std::thread([window, id, mode, reconnect, check_playback,
+                         result = std::move(result)]() mutable {
               auto completed = std::make_unique<AudioModeTaskResult>();
               completed->method_result = std::move(result);
               const HRESULT com_result =
@@ -305,9 +303,14 @@ bool FlutterWindow::OnCreate() {
                       "无法初始化后台音频策略线程。");
                 }
                 AudioManager background_audio_manager;
-                completed->status = reconnect
-                    ? background_audio_manager.Reconnect(Utf8ToWide(id), mode)
-                    : background_audio_manager.SetMode(Utf8ToWide(id), mode);
+                const auto device_id = Utf8ToWide(id);
+                if (check_playback) {
+                  completed->status = background_audio_manager.CheckPlayback(device_id);
+                } else if (reconnect) {
+                  completed->status = background_audio_manager.Reconnect(device_id, mode);
+                } else {
+                  completed->status = background_audio_manager.SetMode(device_id, mode);
+                }
               } catch (const std::exception& error) {
                 completed->error = error.what();
               }

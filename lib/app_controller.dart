@@ -1,12 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider_windows/path_provider_windows.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'bluetooth_audio_platform.dart';
+import 'local_preferences.dart';
 import 'models.dart';
 
 class AppController extends ChangeNotifier {
@@ -24,7 +22,7 @@ class AppController extends ChangeNotifier {
 
   final BluetoothAudioPlatform platform;
   final PathProviderWindows? preferencesPathProvider;
-  SharedPreferences? _preferences;
+  LocalPreferences? _preferences;
   Timer? _watchdogTimer;
   StreamSubscription<BluetoothAudioStatus>? _statusSubscription;
   bool _refreshing = false;
@@ -41,7 +39,8 @@ class AppController extends ChangeNotifier {
   String? error;
   String? _preferencesWarning;
 
-  String? get audioPageMessage => error ?? _preferencesWarning;
+  String? get audioPageMessage =>
+      error ?? _preferences?.warning ?? _preferencesWarning;
   bool get applyingMode => _applyingMode;
   BluetoothAudioMode get effectiveMode => status.effectiveMode(desiredMode);
   String get effectiveModeLabel {
@@ -54,7 +53,9 @@ class AppController extends ChangeNotifier {
   Future<void> initialize() async {
     try {
       try {
-        _preferences = await _loadPreferences();
+        _preferences = await LocalPreferences.open(
+          preferencesPathProvider ?? PathProviderWindows(),
+        );
       } catch (exception) {
         final detail = exception is FormatException
             ? exception.message
@@ -103,36 +104,6 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  Future<SharedPreferences> _loadPreferences() async {
-    try {
-      return await SharedPreferences.getInstance();
-    } catch (exception) {
-      if (exception is! FormatException && exception is! FileSystemException) {
-        rethrow;
-      }
-      final directory = await (preferencesPathProvider ?? PathProviderWindows())
-          .getApplicationSupportPath();
-      if (directory == null) rethrow;
-
-      // Use the same Windows support directory and file as the preferences
-      // plugin. Confirm corruption before moving the file.
-      final file = File(
-        '$directory${Platform.pathSeparator}shared_preferences.json',
-      );
-      final bytes = await file.readAsBytes();
-      try {
-        jsonDecode(utf8.decode(bytes));
-      } on FormatException {
-        final timestamp = DateTime.now().microsecondsSinceEpoch;
-        await file.rename('${file.path}.corrupt-$timestamp');
-        final preferences = await SharedPreferences.getInstance();
-        _preferencesWarning = '本地设置文件已损坏，已保留备份并恢复默认设置。';
-        return preferences;
-      }
-      rethrow;
-    }
-  }
-
   Future<void> _handleNativeStatus(BluetoothAudioStatus nextStatus) async {
     if (_applyingMode) return;
     final connectionChanged = status.connected != nextStatus.connected;
@@ -166,7 +137,9 @@ class AppController extends ChangeNotifier {
         await platform.clearWatch();
         status = BluetoothAudioStatus.offline;
       } else {
-        await _preferences?.setString(_selectedDeviceKey, device.id);
+        if (savedId != device.id) {
+          await _preferences?.set(_selectedDeviceKey, device.id);
+        }
         status = await platform.getStatus(device.id);
         await platform.watchDevice(device.id);
         if (reapplyDesiredMode &&
@@ -200,7 +173,7 @@ class AppController extends ChangeNotifier {
     final device = _findDevice(id);
     if (device == null) return;
     selectedDevice = device;
-    await _preferences?.setString(_selectedDeviceKey, device.id);
+    await _preferences?.set(_selectedDeviceKey, device.id);
     await refresh();
   }
 
@@ -212,7 +185,7 @@ class AppController extends ChangeNotifier {
       return;
     }
     desiredMode = mode;
-    await _preferences?.setString(_desiredModeKey, mode.wireName);
+    await _preferences?.set(_desiredModeKey, mode.wireName);
     final device = selectedDevice;
     if (device == null || !status.connected) {
       status = BluetoothAudioStatus.offline;
@@ -234,7 +207,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> setLaunchAtStartup(bool enabled) async {
     launchAtStartupEnabled = enabled;
-    await _preferences?.setBool(_launchAtStartupKey, enabled);
+    await _preferences?.set(_launchAtStartupKey, enabled);
     await _setStartupRegistration(enabled, reportError: true);
     notifyListeners();
   }
@@ -270,7 +243,7 @@ class AppController extends ChangeNotifier {
   Future<void> setDarkTheme(bool enabled) async {
     if (darkThemeEnabled == enabled) return;
     darkThemeEnabled = enabled;
-    await _preferences?.setBool(_darkThemeKey, enabled);
+    await _preferences?.set(_darkThemeKey, enabled);
     notifyListeners();
   }
 
