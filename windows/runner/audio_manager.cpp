@@ -1,6 +1,7 @@
 #include "audio_manager.h"
 
 #include <windows.h>
+#include <audioclient.h>
 #include <bluetoothapis.h>
 #include <endpointvolume.h>
 
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <sstream>
 #include <thread>
@@ -380,6 +382,80 @@ bool UsesUnifiedRender(const BluetoothAudioDeviceNative& device) {
   return SameEndpointId(device.a2dp_endpoint_id, device.hfp_render_endpoint_id);
 }
 
+using WaveFormat = std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)>;
+
+// Initializing a shared stream tests the Windows engine without playing sound.
+// IsFormatSupported(SHARED) alone can accept a broken 44.1 kHz configuration.
+HRESULT CheckSharedStream(IMMDevice* endpoint, DWORD expected_rate) {
+  ComPtr<IAudioClient> client;
+  HRESULT hr = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL,
+                                  nullptr, &client);
+  if (FAILED(hr)) return hr;
+  WAVEFORMATEX* raw = nullptr;
+  hr = client->GetMixFormat(&raw);
+  WaveFormat mix(raw, CoTaskMemFree);
+  if (FAILED(hr)) return hr;
+  if (!mix || mix->nSamplesPerSec != expected_rate) return S_FALSE;
+  return client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix.get(), nullptr);
+}
+
+void SetRate(WAVEFORMATEX& format, DWORD rate) {
+  format.nSamplesPerSec = rate;
+  format.nAvgBytesPerSec = rate * format.nBlockAlign;
+}
+
+void RepairUnsupportedRate(const std::wstring& id) {
+  ComPtr<IPolicyConfig> policy;
+  if (FAILED(CoCreateInstance(CLSID_PolicyConfigClient, nullptr, CLSCTX_ALL,
+                              IID_PPV_ARGS(&policy)))) return;
+  WAVEFORMATEX* raw_device = nullptr;
+  if (FAILED(policy->GetDeviceFormat(id.c_str(), 0, &raw_device))) return;
+  WaveFormat device(raw_device, CoTaskMemFree);
+  if (!device || device->nChannels != 2 || device->wBitsPerSample != 16 ||
+      device->nSamplesPerSec != 44100) return;
+
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  ComPtr<IMMDevice> endpoint;
+  ComPtr<IAudioClient> client;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                              CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) ||
+      FAILED(enumerator->GetDevice(id.c_str(), &endpoint)) ||
+      FAILED(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL,
+                                nullptr, &client))) return;
+
+  // Never change a working format, or treat a busy/disconnected endpoint
+  // as a sample-rate mismatch. Keep the original channel layout and bit depth.
+  if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, device.get(),
+                                nullptr) != AUDCLNT_E_UNSUPPORTED_FORMAT ||
+      CheckSharedStream(endpoint.Get(), 44100) != AUDCLNT_E_UNSUPPORTED_FORMAT) {
+    return;
+  }
+  WAVEFORMATEX* raw_mix = nullptr;
+  if (FAILED(policy->GetMixFormat(id.c_str(), &raw_mix))) return;
+  WaveFormat mix(raw_mix, CoTaskMemFree);
+  if (!mix || mix->nChannels != 2 || mix->nSamplesPerSec != 44100) return;
+  SetRate(*device, 48000);
+  SetRate(*mix, 48000);
+  if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, device.get(),
+                                nullptr) != S_OK ||
+      !SameEndpointId(DefaultEndpointId(eRender), id)) return;
+  client.Reset();
+  HRESULT hr = policy->SetDeviceFormat(id.c_str(), device.get(), mix.get());
+  if (FAILED(hr)) throw HResultError("Set 48 kHz playback format", hr);
+
+  // The engine may briefly invalidate clients while applying the new format.
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    hr = CheckSharedStream(endpoint.Get(), 48000);
+    if (hr == S_OK) return;
+  }
+  SetRate(*device, 44100);
+  SetRate(*mix, 44100);
+  const HRESULT restored = policy->SetDeviceFormat(id.c_str(), device.get(), mix.get());
+  if (FAILED(restored)) throw HResultError("Restore audio format", restored);
+  throw std::runtime_error("耳机播放格式验证失败，已恢复原设置。");
+}
+
 }  // namespace
 
 std::vector<BluetoothAudioDeviceNative> AudioManager::ListDevices() {
@@ -398,7 +474,9 @@ std::vector<BluetoothAudioDeviceNative> AudioManager::ListDevices() {
     device.connected = device.connected || IsActive(endpoint.state);
 
     if (endpoint.flow == eRender && endpoint.form_factor == Headphones) {
-      device.a2dp_endpoint_id = endpoint.endpoint_id;
+      if (device.a2dp_endpoint_id.empty() || IsActive(endpoint.state)) {
+        device.a2dp_endpoint_id = endpoint.endpoint_id;
+      }
     } else if (endpoint.flow == eRender &&
                endpoint.form_factor == Headset) {
       device.hfp_render_endpoint_id = endpoint.endpoint_id;
@@ -512,6 +590,17 @@ BluetoothAudioStatusNative AudioManager::GetStatus(
   return status;
 }
 
+BluetoothAudioStatusNative AudioManager::CheckPlayback(
+    const std::wstring& device_id) {
+  const auto status = GetStatus(device_id);
+  if (status.connected && status.a2dp_is_default && !status.hfp_active &&
+      status.mode == "a2dp") {
+    const auto device = FindDevice(device_id);
+    RepairUnsupportedRate(device.a2dp_endpoint_id);
+  }
+  return status;
+}
+
 void AudioManager::SetDefaultEndpoint(const std::wstring& endpoint_id) {
   ComPtr<IPolicyConfig> policy;
   const HRESULT create_result =
@@ -614,7 +703,7 @@ BluetoothAudioStatusNative AudioManager::SetMode(
   }
 
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
-  return GetStatus(device_id);
+  return CheckPlayback(device_id);
 }
 
 BluetoothAudioStatusNative AudioManager::Reconnect(
